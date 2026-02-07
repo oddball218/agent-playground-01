@@ -22,7 +22,7 @@ use turbo_tasks_fs::{
 };
 use turbopack_core::{
     asset::{Asset, AssetContent},
-    chunk::ChunkingContext,
+    chunk::{ChunkItemExt, ChunkableModule, ChunkingContext},
     context::{AssetContext, ProcessResult},
     file_source::FileSource,
     ident::AssetIdent,
@@ -30,8 +30,8 @@ use turbopack_core::{
         Issue, IssueExt, IssueSeverity, IssueSource, IssueStage, OptionIssueSource,
         OptionStyledString, StyledString,
     },
-    module_graph::{ModuleGraph, SingleModuleGraph},
-    reference_type::{InnerAssets, ReferenceType},
+    module_graph::{ModuleGraph, SingleModuleGraph, chunk_group_info::ChunkGroupEntry},
+    reference_type::{EcmaScriptModulesReferenceSubType, InnerAssets, ReferenceType},
     resolve::{
         options::{ConditionValue, ResolveInPackage, ResolveIntoPackage, ResolveOptions},
         parse::Request,
@@ -43,6 +43,7 @@ use turbopack_core::{
     source_transform::SourceTransform,
     virtual_source::VirtualSource,
 };
+use turbopack_ecmascript::chunk::EcmascriptChunkItem;
 use turbopack_resolve::{
     ecmascript::get_condition_maps, resolve::resolve_options,
     resolve_options_context::ResolveOptionsContext,
@@ -280,6 +281,7 @@ impl WebpackLoadersProcessedAsset {
             env: *env,
             context_source_for_issue: self.source,
             chunking_context: *chunking_context,
+            evaluate_context: transform.evaluate_context,
             module_graph,
             resolve_options_context: Some(transform.resolve_options_context),
             args: vec![
@@ -426,14 +428,38 @@ pub enum RequestMessage {
     },
     #[serde(rename_all = "camelCase")]
     TrackFileRead { file: RcStr },
+    #[serde(rename_all = "camelCase")]
+    ImportModule { lookup_path: RcStr, request: RcStr },
+}
+
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportModuleItem {
+    id: RcStr,
+    code: RcStr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_map: Option<RcStr>,
+    module_and_exports: bool,
+    /// For async modules (wasm imports, top-level await, etc.), whether
+    /// the module itself contains a top-level `await`. `None` if the
+    /// module is not async.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_top_level_await: Option<bool>,
 }
 
 #[derive(Serialize, Debug)]
 #[serde(untagged)]
 pub enum ResponseMessage {
-    Resolve { path: RcStr },
+    Resolve {
+        path: RcStr,
+    },
     // Only used for tracking invalidations, no content is returned.
     TrackFileRead {},
+    #[serde(rename_all = "camelCase")]
+    ImportModule {
+        entry_id: RcStr,
+        modules: Vec<ImportModuleItem>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, TaskInput, Debug, TraceRawVcs, Encode, Decode)]
@@ -444,6 +470,7 @@ pub struct WebpackLoaderContext {
     pub context_source_for_issue: ResolvedVc<Box<dyn Source>>,
     pub module_graph: ResolvedVc<ModuleGraph>,
     pub chunking_context: ResolvedVc<Box<dyn ChunkingContext>>,
+    pub evaluate_context: ResolvedVc<Box<dyn AssetContext>>,
     pub resolve_options_context: Option<ResolvedVc<ResolveOptionsContext>>,
     pub args: Vec<ResolvedVc<JsonValue>>,
     pub additional_invalidation: ResolvedVc<Completion>,
@@ -626,6 +653,138 @@ impl EvaluateContext for WebpackLoaderContext {
                 // await the read though to cover at least one class of race conditions.
                 let _ = &*self.cwd.join(&file)?.read().await?;
                 Ok(ResponseMessage::TrackFileRead {})
+            }
+            RequestMessage::ImportModule {
+                lookup_path,
+                request,
+            } => {
+                let Some(resolve_options_context) = self.resolve_options_context else {
+                    bail!("Resolve options are not available in this context");
+                };
+                let lookup_path = self.cwd.join(&lookup_path)?;
+
+                // Resolve using the project's resolve options (same as the
+                // Resolve handler) with ESM reference type so TS/JSON
+                // extensions are resolved.
+                let request_vc = Request::parse(Pattern::Constant(request.clone()));
+                let options = resolve_options(lookup_path.clone(), *resolve_options_context);
+
+                let resolved = resolve(
+                    lookup_path.clone(),
+                    ReferenceType::EcmaScriptModules(
+                        EcmaScriptModulesReferenceSubType::ImportModule,
+                    ),
+                    request_vc,
+                    options,
+                );
+
+                let Some(source) = *resolved.first_source().await? else {
+                    bail!(
+                        "importModule: unable to resolve {} in {}",
+                        request,
+                        lookup_path.value_to_string().await?
+                    );
+                };
+
+                // Process the source through Turbopack's compilation
+                // pipeline (SWC for TypeScript, JSON parsing, etc.)
+                let process_result = self
+                    .evaluate_context
+                    .process(
+                        *source,
+                        ReferenceType::EcmaScriptModules(
+                            EcmaScriptModulesReferenceSubType::ImportModule,
+                        ),
+                    )
+                    .await?;
+                let ProcessResult::Module(module) = &*process_result else {
+                    bail!("importModule: failed to process source into a module");
+                };
+                let module = *module;
+
+                // Build a module graph from the resolved module and its
+                // transitive dependencies
+                let single_graph = SingleModuleGraph::new_with_entry(
+                    ChunkGroupEntry::Entry(vec![module]),
+                    false,
+                    false,
+                );
+                let import_module_graph = ModuleGraph::from_single_graph(single_graph)
+                    .connect()
+                    .to_resolved()
+                    .await?;
+
+                let import_mg_vc = *import_module_graph;
+
+                // Get the entry module's chunk item ID
+                let entry_chunkable = Vc::try_resolve_sidecast::<Box<dyn ChunkableModule>>(*module)
+                    .await?
+                    .context("importModule: entry module is not chunkable")?;
+                let entry_chunk_item =
+                    entry_chunkable.as_chunk_item(import_mg_vc, *self.chunking_context);
+                let entry_id: RcStr = entry_chunk_item.id().await?.to_string().into();
+
+                // Generate code for all modules in the graph,
+                // computing async module info so that modules with
+                // top-level await (e.g. WebAssembly imports) get
+                // the proper ctx.a() wrapper in their generated code.
+                let import_mg_ref = import_mg_vc.await?;
+                let async_modules_info = import_mg_vc.async_module_info().await?;
+                let mut module_items = Vec::new();
+                for m in import_mg_ref.iter_nodes() {
+                    let Some(chunkable) =
+                        Vc::try_resolve_sidecast::<Box<dyn ChunkableModule>>(*m).await?
+                    else {
+                        continue;
+                    };
+
+                    let chunk_item = chunkable.as_chunk_item(import_mg_vc, *self.chunking_context);
+
+                    let Some(ecma_item) =
+                        Vc::try_resolve_sidecast::<Box<dyn EcmascriptChunkItem>>(chunk_item)
+                            .await?
+                    else {
+                        continue;
+                    };
+
+                    let async_info = if async_modules_info.contains(&m) {
+                        Some(
+                            import_mg_vc
+                                .referenced_async_modules(*m)
+                                .to_resolved()
+                                .await?,
+                        )
+                    } else {
+                        None
+                    };
+
+                    let content = ecma_item
+                        .content_with_async_module_info(async_info.map(|v| *v), false)
+                        .await?;
+                    let id: RcStr = chunk_item.id().await?.to_string().into();
+                    let code: RcStr = content.inner_code.to_str()?.into_owned().into();
+                    let source_map = match &content.source_map {
+                        Some(sm) => Some(RcStr::from(sm.to_str()?.into_owned())),
+                        None => None,
+                    };
+
+                    module_items.push(ImportModuleItem {
+                        id,
+                        code,
+                        source_map,
+                        module_and_exports: content.options.module_and_exports,
+                        has_top_level_await: content
+                            .options
+                            .async_module
+                            .as_ref()
+                            .map(|opts| opts.has_top_level_await),
+                    });
+                }
+
+                Ok(ResponseMessage::ImportModule {
+                    entry_id,
+                    modules: module_items,
+                })
             }
         }
     }
