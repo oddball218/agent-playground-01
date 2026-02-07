@@ -11,7 +11,7 @@ import {
  */
 export function prerenderAndAbortInSequentialTasks<R>(
   prerender: () => Promise<R>,
-  abort: () => void
+  abort: () => void | Promise<void>
 ): Promise<R> {
   if (process.env.NEXT_RUNTIME === 'edge') {
     throw new InvariantError(
@@ -31,10 +31,10 @@ export function prerenderAndAbortInSequentialTasks<R>(
           reject(err)
         }
       })
-      scheduleTimeout(() => {
+      scheduleTimeout(async () => {
         try {
           expectNoPendingImmediates()
-          abort()
+          await abort()
           resolve(pendingResult)
         } catch (err) {
           reject(err)
@@ -51,7 +51,7 @@ export function prerenderAndAbortInSequentialTasks<R>(
 export function prerenderAndAbortInSequentialTasksWithStages<R>(
   prerender: () => Promise<R>,
   advanceStage: () => void,
-  abort: () => void
+  abort: () => void | Promise<void>
 ): Promise<R> {
   if (process.env.NEXT_RUNTIME === 'edge') {
     throw new InvariantError(
@@ -79,10 +79,10 @@ export function prerenderAndAbortInSequentialTasksWithStages<R>(
           reject(err)
         }
       })
-      scheduleTimeout(() => {
+      scheduleTimeout(async () => {
         try {
           expectNoPendingImmediates()
-          abort()
+          await abort()
           resolve(pendingResult)
         } catch (err) {
           reject(err)

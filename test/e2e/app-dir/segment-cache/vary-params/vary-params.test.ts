@@ -83,10 +83,7 @@ describe('segment cache - vary params', () => {
     expect(await page.text()).toContain('Item: headphones')
   })
 
-  // TODO: Re-enable once vary params tracking is implemented for runtime
-  // prefetch abort paths. The abort timing needs to resolve vary params before
-  // the abort signal fires. See static-siblings-infrastructure branch.
-  it.skip('renders cached loading state instantly with runtime prefetching', async () => {
+  it('renders cached loading state instantly with runtime prefetching', async () => {
     // Setup: Page accesses `category` in static portion (tracked in varyParams),
     // but accesses `itemId` only after connection() (not tracked).
     let act: ReturnType<typeof createRouterAct>

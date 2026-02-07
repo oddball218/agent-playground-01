@@ -1319,6 +1319,8 @@ async function finalRuntimeServerPrerender(
   const { promise: runtimeStagePromise, resolve: resolveBlockedRuntimeAPIs } =
     createPromiseWithResolvers<void>()
 
+  const varyParamsAccumulator = createResponseVaryParamsAccumulator()
+
   const finalServerPrerenderStore: PrerenderStoreModernRuntime = {
     type: 'prerender-runtime',
     phase: 'render',
@@ -1338,8 +1340,7 @@ async function finalRuntimeServerPrerender(
     prerenderResumeDataCache,
     renderResumeDataCache,
     hmrRefreshHash: undefined,
-    // TODO: Enable vary params tracking for runtime prefetches.
-    varyParamsAccumulator: null,
+    varyParamsAccumulator,
     // Used to separate the "Static" stage from the "Runtime" stage.
     runtimeStagePromise,
     // These are not present in regular prerenders, but allowed in a runtime prerender.
@@ -1383,7 +1384,7 @@ async function finalRuntimeServerPrerender(
       // we'll abort, but we'll produce at least as much output as a static prerender would.
       resolveBlockedRuntimeAPIs()
     },
-    () => {
+    async () => {
       // Abort.
       if (finalServerController.signal.aborted) {
         // If the server controller is already aborted we must have called something
@@ -1397,6 +1398,14 @@ async function finalRuntimeServerPrerender(
         // there is something unfinished.
         serverIsDynamic = true
       }
+
+      // Resolve vary params before aborting. This must happen before the
+      // abort signal fires so Flight can serialize the resolved thenables. If
+      // the prerender was already aborted due to sync IO access, the vary
+      // params will halt and the client will treat the vary params as unknown.
+      // This an acceptable deopt case because sync IO is an anti-pattern.
+      await finishAccumulatingVaryParams(varyParamsAccumulator)
+
       finalServerController.abort()
     }
   )
