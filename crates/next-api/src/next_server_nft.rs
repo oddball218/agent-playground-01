@@ -13,6 +13,7 @@ use turbo_tasks::{
 use turbo_tasks_fs::{
     DirectoryContent, DirectoryEntry, File, FileContent, FileSystemPath, glob::Glob,
 };
+use turbo_tasks_hash::Xxh3Hash64Hasher;
 use turbopack::externals_tracing_module_context;
 use turbopack_core::{
     asset::{Asset, AssetContent},
@@ -111,25 +112,30 @@ impl Asset for ServerNftJsonAsset {
                 .await?
                 .iter()
                 .map(async |m| {
-                    base_dir
-                        .get_relative_path_to(&*m.path().await?)
-                        .context("failed to compute relative path for server NFT JSON")
+                    Ok((
+                        base_dir
+                            .get_relative_path_to(&*m.path().await?)
+                            .context("failed to compute relative path for server NFT JSON")?,
+                        *m.content().hash().await?,
+                    ))
                 })
                 .try_join()
                 .await?;
 
         // A few hardcoded files (not recursive)
-        server_output_assets.push("./package.json".into());
+        // TODO hash
+        server_output_assets.push(("./package.json".into(), 0));
 
         let next_dir = get_next_package(this.project.project_path().owned().await?).await?;
         for ty in ["app-page", "pages"] {
             let dir = next_dir.join(&format!("dist/server/route-modules/{ty}"))?;
             let module_path = dir.join("module.compiled.js")?;
-            server_output_assets.push(
+            server_output_assets.push((
                 base_dir
                     .get_relative_path_to(&module_path)
                     .context("failed to compute relative path for server NFT JSON")?,
-            );
+                *module_path.read().hash().await?,
+            ));
 
             let contexts_dir = dir.join("vendored/contexts")?;
             let DirectoryContent::Entries(contexts_files) = &*contexts_dir.read_dir().await? else {
@@ -143,11 +149,12 @@ impl Asset for ServerNftJsonAsset {
                     continue;
                 };
                 if file.extension() == "js" {
-                    server_output_assets.push(
+                    server_output_assets.push((
                         base_dir
                             .get_relative_path_to(file)
                             .context("failed to compute relative path for server NFT JSON")?,
-                    )
+                        *file.read().hash().await?,
+                    ))
                 }
             }
         }
@@ -158,9 +165,18 @@ impl Asset for ServerNftJsonAsset {
         // was required.
         server_output_assets.dedup();
 
+        let mut hasher = Xxh3Hash64Hasher::new();
+        for (name, hash) in &server_output_assets {
+            hasher.write_ref(name);
+            hasher.write_ref(hash);
+        }
+        let hasher = hasher.finish();
+        let files: Vec<_> = server_output_assets.iter().map(|(k, _)| k).collect();
+
         let json = json!({
           "version": 1,
-          "files": server_output_assets
+          "files": files,
+          "hash": hasher
         });
 
         Ok(AssetContent::file(
